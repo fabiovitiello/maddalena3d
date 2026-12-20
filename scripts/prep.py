@@ -26,6 +26,18 @@ MODELS = {
     "centro_maddalena": dict(ll_bbox=(9.3990, 41.2105, 9.4150, 41.2235), scale=6500, vexag=1.0,
                              cell_m=2.0, base_mm=2.5, land_lift_mm=0.4, margin_m=0,
                              buildings=True, islands_only=True),
+    # isola di Caprera intera: 1:36.000, rilievo 1.5x; edifici come rilievi minimi (altezza 1.5x)
+    "caprera": dict(ll_bbox=(9.438, 41.177, 9.502, 41.243), scale=36000, vexag=1.5,
+                    cell_m=8.0, base_mm=2.0, land_lift_mm=0.6, margin_m=200,
+                    buildings=True, bld_min_area_mm2=0.08, islands_only=True,
+                    height_override=[(41.2158, 9.4618, 130, 4.5)]),
+    # Compendio Garibaldino (Casa Bianca): 1:2.000, tutto in scala reale.
+    # Riquadro tutto su terra: la base parte dalla quota minima del riquadro (ground_from_min)
+    "compendio_garibaldino": dict(ll_bbox=(9.4592, 41.2138, 9.4644, 41.2178), scale=2000, vexag=1.0,
+                                  cell_m=1.0, base_mm=3.0, land_lift_mm=0.0, margin_m=0, ground_from_min=True,
+                                  buildings=True, islands_only=True,
+                                  # edifici del Compendio: a un piano con tetto a terrazza
+                                  height_override=[(41.2158, 9.4618, 130, 4.5)]),
 }
 
 # ---------------------------------------------------------------- DEM
@@ -182,12 +194,17 @@ def build(name, cfg, dem_sample, land):
     X, Y = np.meshgrid(xs, ys)
     lon, lat = to_ll.transform(X, Y)
     elev = np.maximum(dem_sample(lon, lat), 0.0)
-    landc = land.intersection(clip)
+    landc = land.intersection(clip.buffer(cell * 2))  # non ritagliare sul bordo esatto: i punti sul bordo risulterebbero "mare"
+    shapely.prepare(landc)
     mask = shapely.contains_xy(landc, X, Y)
     if cfg["buildings"]:
         # DSM -> terreno nudo: minimo locale (~40 m) poi media, per non contare due volte gli edifici
         r = max(1, int(20 / cell))
         elev = box_blur(min_filter(elev, r), r)
+    if cfg.get("ground_from_min"):
+        assert mask.all(), "ground_from_min vale solo per riquadri tutti su terra"
+        print(f"  quota minima del riquadro {elev.min():.1f} m: la base parte da lì")
+        elev = elev - elev.min()
     land_z = cfg["base_mm"] + cfg["land_lift_mm"] + elev * k * cfg["vexag"]
     Z = np.where(mask, land_z, cfg["base_mm"]).astype(np.float32)
     V, F = heightfield_solid(Z, cell * k)
@@ -201,10 +218,14 @@ def build(name, cfg, dem_sample, land):
             j = np.clip(np.round((np.asarray(px) - x0) / cell).astype(int), 0, nx - 1)
             i = np.clip(np.round((y1 - np.asarray(py)) / cell).astype(int), 0, ny - 1)
             return Z[i, j]
+        overrides = [(*to_utm.transform(lo, la), r, hh) for la, lo, r, hh in cfg.get("height_override", [])]
+        min_area = cfg.get("bld_min_area_mm2", 0.3)  # sotto questa superficie non è stampabile
         BV, BF, off, hs = [], [], 0, []
         for poly, h in blds:
-            p = transform(lambda x, y, z=None: ((x - x0) * k, (y - y0) * k), poly).simplify(0.05)
-            if p.is_empty or not isinstance(p, Polygon) or p.area < 0.3: continue  # < 0.3 mm²: non stampabile
+            for ox, oy, r, hh in overrides:
+                if math.hypot(poly.centroid.x - ox, poly.centroid.y - oy) < r: h = hh
+            p = shapely.transform(poly, lambda c: (c - [x0, y0]) * k).simplify(0.05)
+            if p.is_empty or not isinstance(p, Polygon) or p.area < min_area: continue
             cx, cy = np.array(poly.exterior.coords).T
             zg = zat(cx, cy)
             z0 = float(zg.min()) - 0.3
