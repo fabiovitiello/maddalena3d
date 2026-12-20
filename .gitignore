@@ -1,0 +1,5 @@
+data/
+output/
+release/
+*.blend1
+__pycache__/
